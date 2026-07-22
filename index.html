@@ -67,6 +67,49 @@
             flex-direction: column;
         }
         
+        .date-container {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+        }
+
+        .date-container input[type="date"] {
+            flex: 1;
+            padding: 12px;
+            border: 2px solid #e0e0e0;
+            border-radius: 8px;
+            font-size: 1em;
+            font-family: inherit;
+            background: white;
+            transition: all 0.3s ease;
+        }
+
+        .date-container input[type="date"]:focus {
+            outline: none;
+            border-color: #8C1515;
+            box-shadow: 0 0 0 3px rgba(140, 21, 21, 0.1);
+        }
+
+        .date-separator {
+            color: #666;
+            font-weight: 600;
+            font-size: 0.9em;
+        }
+
+        .date-summary {
+            margin-top: 15px;
+            padding: 12px 18px;
+            background: #f8f9fa;
+            border-left: 4px solid #8C1515;
+            border-radius: 6px;
+            font-size: 0.95em;
+            color: #444;
+        }
+
+        .date-summary strong {
+            color: #8C1515;
+        }
+
         .button-container {
             display: flex;
             gap: 10px;
@@ -219,13 +262,25 @@
             </div>
             
             <div class="control-group">
+                <label for="startDate">Date Range</label>
+                <div class="date-container">
+                    <input type="date" id="startDate">
+                    <span class="date-separator">to</span>
+                    <input type="date" id="endDate">
+                </div>
+            </div>
+
+            <div class="control-group">
                 <label>Quick Actions</label>
                 <div class="button-container">
+                    <button id="allDatesButton">📅 All Dates</button>
                     <button id="refreshButton">🔄 Refresh Data</button>
                     <button id="clearButton">Clear All Athletes</button>
                 </div>
             </div>
         </div>
+
+        <div class="date-summary" id="dateSummary"></div>
         
         <div class="athlete-selection" id="athleteChips"></div>
         
@@ -259,8 +314,38 @@
         
         // ===== GLOBAL VARIABLES =====
         let data = [];
-        let cleanData = [];
+        let cleanData = [];      // all valid rows, unfiltered
+        let filteredData = [];   // rows within the selected date range
         let athletes = [];
+
+        // ===== DATE PARSING =====
+        // Defined at top level so every function below can reach it
+        function parseDate(dateStr) {
+            // Already a Date object (Apps Script sometimes returns these)
+            if (dateStr instanceof Date) {
+                return dateStr;
+            }
+
+            if (dateStr === null || dateStr === undefined) {
+                return new Date(NaN);
+            }
+
+            const str = String(dateStr);
+
+            // ISO format from Apps Script, e.g. "2026-01-26T08:00:00.000Z"
+            if (str.includes('T') || str.includes('-')) {
+                return new Date(str);
+            }
+
+            // M/D/YYYY format
+            const parts = str.split('/');
+            if (parts.length !== 3) {
+                return new Date(NaN);
+            }
+            if (parts[0].length === 1) parts[0] = '0' + parts[0];
+            if (parts[1].length === 1) parts[1] = '0' + parts[1];
+            return new Date(parts[2], parts[0] - 1, parts[1]);
+        }
         let selectedAthletes = [];
         let teamChart = null;
         let athleteChart = null;
@@ -275,17 +360,13 @@
                     throw new Error(`HTTP error! Status: ${response.status}`);
                 }
                 
-                // Get JSON data from Apps Script
                 const jsonData = await response.json();
                 console.log('✅ Data fetched successfully');
-                console.log('📊 Type of data:', typeof jsonData);
-                console.log('📊 Is array?', Array.isArray(jsonData));
-                console.log('📊 Data:', jsonData);
-                
+
                 if (!jsonData) {
                     throw new Error('No data returned from Apps Script');
                 }
-                
+
                 if (!Array.isArray(jsonData)) {
                     console.error('❌ Expected array but got:', jsonData);
                     throw new Error('Data is not in the expected array format');
@@ -300,30 +381,158 @@
                 throw error;
             }
         }
-        
+
+        // ===== DATE RANGE FILTERING =====
+
+        // Turn a Date into the YYYY-MM-DD string the date inputs use
+        function toInputValue(date) {
+            const y = date.getFullYear();
+            const m = String(date.getMonth() + 1).padStart(2, '0');
+            const d = String(date.getDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+        }
+
+        // Set the two date boxes to the full span of available data
+        function setDateInputsToFullRange() {
+            if (cleanData.length === 0) return;
+
+            const dates = cleanData.map(row => parseDate(row.Date)).filter(d => !isNaN(d));
+            if (dates.length === 0) return;
+
+            const minDate = new Date(Math.min(...dates));
+            const maxDate = new Date(Math.max(...dates));
+
+            const startInput = document.getElementById('startDate');
+            const endInput = document.getElementById('endDate');
+
+            // Constrain pickers to dates that actually exist in the sheet
+            startInput.min = toInputValue(minDate);
+            startInput.max = toInputValue(maxDate);
+            endInput.min = toInputValue(minDate);
+            endInput.max = toInputValue(maxDate);
+
+            startInput.value = toInputValue(minDate);
+            endInput.value = toInputValue(maxDate);
+        }
+
+        // Rebuild filteredData and the athlete list from the current date boxes
+        function applyDateFilter() {
+            const startValue = document.getElementById('startDate').value;
+            const endValue = document.getElementById('endDate').value;
+
+            if (!startValue || !endValue) {
+                filteredData = cleanData;
+            } else {
+                // Parse as local dates so there's no timezone shift
+                const [sy, sm, sd] = startValue.split('-').map(Number);
+                const [ey, em, ed] = endValue.split('-').map(Number);
+                const start = new Date(sy, sm - 1, sd, 0, 0, 0);
+                const end = new Date(ey, em - 1, ed, 23, 59, 59);
+
+                filteredData = cleanData.filter(row => {
+                    const rowDate = parseDate(row.Date);
+                    return rowDate >= start && rowDate <= end;
+                });
+            }
+
+            // Only show athletes who actually tested in this window
+            athletes = [...new Set(filteredData.map(row => row.Name))].filter(name => name).sort();
+
+            // Drop any selected athlete who isn't in this window anymore
+            selectedAthletes = selectedAthletes.filter(name => athletes.includes(name));
+
+            console.log(`📅 Date filter: ${filteredData.length} of ${cleanData.length} rows, ${athletes.length} athletes`);
+
+            updateDateSummary();
+        }
+
+        // Text bar under the controls describing the current window
+        function updateDateSummary() {
+            const summaryEl = document.getElementById('dateSummary');
+            if (!summaryEl) return;
+
+            if (filteredData.length === 0) {
+                summaryEl.innerHTML = `<strong>No test data in this date range.</strong> Try widening the dates or click "All Dates".`;
+                return;
+            }
+
+            const dates = filteredData.map(row => parseDate(row.Date));
+            const minDate = new Date(Math.min(...dates));
+            const maxDate = new Date(Math.max(...dates));
+            const fmt = { year: 'numeric', month: 'short', day: 'numeric' };
+            const testDays = new Set(filteredData.map(row => parseDate(row.Date).getTime())).size;
+
+            summaryEl.innerHTML = `Showing <strong>${filteredData.length}</strong> tests from ` +
+                `<strong>${athletes.length}</strong> athletes across <strong>${testDays}</strong> test days ` +
+                `(${minDate.toLocaleDateString('en-US', fmt)} – ${maxDate.toLocaleDateString('en-US', fmt)})`;
+        }
+
+        // Shared by initial load and refresh: strip outliers, reset dates, rebuild filter
+        function processRawData(jsonData, preserveDateRange) {
+            data = jsonData;
+
+            cleanData = data.filter(row => {
+                const jumpHeight = parseFloat(row['Jump Height (Flight Time) in Inches [in]']);
+                const impulse = parseFloat(row['Concentric Impulse [N s]']);
+                return jumpHeight > 5 && impulse > 0;
+            });
+
+            console.log('Clean data rows:', cleanData.length);
+
+            // On refresh, keep whatever window the user had picked
+            const savedStart = document.getElementById('startDate').value;
+            const savedEnd = document.getElementById('endDate').value;
+
+            setDateInputsToFullRange();
+
+            if (preserveDateRange && savedStart && savedEnd) {
+                document.getElementById('startDate').value = savedStart;
+                document.getElementById('endDate').value = savedEnd;
+            }
+
+            applyDateFilter();
+        }
+
         // ===== INITIALIZATION =====
         async function initializeDashboard() {
             try {
                 // Fetch data from Google Sheets (JSON format)
                 const jsonData = await fetchData();
-                
-                // Use JSON data directly (no need to parse CSV)
-                data = jsonData;
-                console.log('Parsed data rows:', data.length);
-                
-                // Filter out outliers
-                cleanData = data.filter(row => {
-                    const jumpHeight = parseFloat(row['Jump Height (Flight Time) in Inches [in]']);
-                    const impulse = parseFloat(row['Concentric Impulse [N s]']);
-                    return jumpHeight > 5 && impulse > 0;
-                });
-                
-                console.log('Clean data rows:', cleanData.length);
 
-                // Get unique athletes
-                athletes = [...new Set(cleanData.map(row => row.Name))].sort();
-                console.log('Athletes found:', athletes.length, athletes);
-                
+                console.log('Parsed data rows:', jsonData.length);
+
+                // Clean, set date boxes to full span, and build the filtered set
+                processRawData(jsonData, false);
+
+                renderAthleteChips();
+                updateCharts();
+
+                console.log('✅ Dashboard initialized successfully!');
+
+            } catch (error) {
+                console.error('❌ Error initializing dashboard:', error);
+                document.querySelector('.container').innerHTML = `
+                    <div style="padding: 40px; text-align: center; font-family: Arial, sans-serif;">
+                        <h1 style="color: #8C1515;">⚠️ Unable to Load Data</h1>
+                        <p style="font-size: 18px; margin: 20px 0;">There was an error loading the jump metrics data from Google Sheets.</p>
+                        <p style="color: #666; font-weight: bold; margin: 20px 0;">Error: ${error.message}</p>
+                        <div style="margin-top: 30px; padding: 20px; background: #f8f9fa; border-radius: 10px; text-align: left; max-width: 700px; margin-left: auto; margin-right: auto;">
+                            <strong style="color: #8C1515; font-size: 16px;">Setup Checklist:</strong>
+                            <ol style="margin-top: 15px; line-height: 2; color: #333;">
+                                <li>Check that the Apps Script URL in this file is correct</li>
+                                <li>Deploy your Apps Script as a web app with <strong>"Anyone"</strong> access</li>
+                                <li>Make sure your Google Sheet is accessible</li>
+                                <li>Open browser console (F12) to see detailed error messages</li>
+                            </ol>
+                            <p style="margin-top: 20px; padding: 15px; background: #fff3cd; border-left: 4px solid #ffc107; color: #856404;">
+                                <strong>💡 Tip:</strong> If you see a CORS error, make sure your Apps Script is deployed with "Anyone" access.
+                            </p>
+                        </div>
+                    </div>
+                `;
+            }
+        }
+
         // Metric configurations
         const metrics = {
             jumpHeight: {
@@ -352,20 +561,11 @@
             }
         };
 
-        function parseDate(dateStr) {
-            // Handle ISO format from Apps Script (e.g., "2026-01-26T08:00:00.000Z")
-            if (dateStr.includes('T') || dateStr.includes('-')) {
-                return new Date(dateStr);
-            }
-            
-            // Handle M/D/YYYY format
-            const parts = dateStr.split('/');
-            if (parts[0].length === 1) parts[0] = '0' + parts[0];
-            if (parts[1].length === 1) parts[1] = '0' + parts[1];
-            return new Date(parts[2], parts[0] - 1, parts[1]);
-        }
-
         function calculateTrendline(data) {
+            if (!data || data.length === 0) {
+                return { points: [], percentIncrease: 0 };
+            }
+
             const firstDate = data[0].date.getTime();
             const points = data.map(d => ({
                 x: (d.date.getTime() - firstDate) / (1000 * 60 * 60 * 24),
@@ -373,6 +573,14 @@
                 date: d.date
             }));
             
+            // A trendline needs at least two points
+            if (points.length < 2) {
+                return {
+                    points: points.map(p => ({ x: p.date, y: p.y })),
+                    percentIncrease: 0
+                };
+            }
+
             const n = points.length;
             const sumX = points.reduce((sum, p) => sum + p.x, 0);
             const sumY = points.reduce((sum, p) => sum + p.y, 0);
@@ -400,7 +608,7 @@
         }
 
         function getAthleteData(athleteName, metric) {
-            const athleteData = cleanData
+            const athleteData = filteredData
                 .filter(row => row.Name === athleteName)
                 .map(row => ({
                     date: parseDate(row.Date),
@@ -414,7 +622,7 @@
         function getTeamAverageData(metric) {
             const dateGroups = {};
             
-            cleanData.forEach(row => {
+            filteredData.forEach(row => {
                 const date = row.Date;
                 if (!dateGroups[date]) {
                     dateGroups[date] = [];
@@ -441,7 +649,18 @@
             
             const teamData = getTeamAverageData(metric);
             console.log('Team data points:', teamData.length);
-            
+
+            // Nothing in this date range — clear the chart and stats
+            if (teamData.length === 0) {
+                if (teamChart) {
+                    teamChart.destroy();
+                    teamChart = null;
+                }
+                document.getElementById('teamStatsGrid').innerHTML =
+                    '<div class="stat-card"><div class="stat-label">No data in selected date range</div></div>';
+                return;
+            }
+
             const firstTest = teamData[0];
             const bestTest = teamData.reduce((best, current) => 
                 current.value > best.value ? current : best
@@ -628,7 +847,6 @@
                 });
                 
                 console.log('Team chart created successfully');
-                console.log('Tooltip enabled:', teamChart.options.plugins.tooltip.enabled);
                 updateStats(metric, teamData, 'teamStatsGrid');
             } catch (error) {
                 console.error('Error creating team chart:', error);
@@ -972,25 +1190,11 @@
                 // Fetch fresh data
                 const jsonData = await fetchData();
                 
-                // Update global variables
-                data = jsonData;
-                
-                // Filter out outliers
-                cleanData = data.filter(row => {
-                    const jumpHeight = parseFloat(row['Jump Height (Flight Time) in Inches [in]']);
-                    const impulse = parseFloat(row['Concentric Impulse [N s]']);
-                    return jumpHeight > 5 && impulse > 0;
-                });
-                
+                // Clean and re-filter, keeping the user's current date window
+                processRawData(jsonData, true);
+
                 console.log('✅ Data refreshed!', cleanData.length, 'rows');
-                
-                // Get unique athletes
-                athletes = [...new Set(cleanData.map(row => row.Name))].filter(name => name).sort();
-                console.log('Athletes found:', athletes.length);
-                
-                // Clear current selections
-                selectedAthletes = [];
-                
+
                 // Re-render everything
                 renderAthleteChips();
                 updateCharts();
@@ -1012,41 +1216,24 @@
             }
         }
 
-        // Event listeners
+        // ===== EVENT LISTENERS =====
+        function onDateRangeChange() {
+            applyDateFilter();
+            renderAthleteChips();
+            updateCharts();
+        }
+
         document.getElementById('metricSelect').addEventListener('change', updateCharts);
         document.getElementById('clearButton').addEventListener('click', clearSelection);
         document.getElementById('refreshButton').addEventListener('click', refreshData);
+        document.getElementById('startDate').addEventListener('change', onDateRangeChange);
+        document.getElementById('endDate').addEventListener('change', onDateRangeChange);
 
-        // Initialize
-                renderAthleteChips();
-                updateCharts();
-                
-                console.log('✅ Dashboard initialized successfully!');
-                
-            } catch (error) {
-                console.error('❌ Error initializing dashboard:', error);
-                document.querySelector('.container').innerHTML = `
-                    <div style="padding: 40px; text-align: center; font-family: Arial, sans-serif;">
-                        <h1 style="color: #8C1515;">⚠️ Unable to Load Data</h1>
-                        <p style="font-size: 18px; margin: 20px 0;">There was an error loading the jump metrics data from Google Sheets.</p>
-                        <p style="color: #666; font-weight: bold; margin: 20px 0;">Error: ${error.message}</p>
-                        <div style="margin-top: 30px; padding: 20px; background: #f8f9fa; border-radius: 10px; text-align: left; max-width: 700px; margin-left: auto; margin-right: auto;">
-                            <strong style="color: #8C1515; font-size: 16px;">Setup Checklist:</strong>
-                            <ol style="margin-top: 15px; line-height: 2; color: #333;">
-                                <li>Replace <code style="background: #e9ecef; padding: 2px 6px; border-radius: 3px;">YOUR_GOOGLE_APPS_SCRIPT_URL_HERE</code> with your actual Apps Script URL</li>
-                                <li>Deploy your Apps Script as a web app with <strong>"Anyone"</strong> access</li>
-                                <li>Make sure your Google Sheet is accessible</li>
-                                <li>Open browser console (F12) to see detailed error messages</li>
-                            </ol>
-                            <p style="margin-top: 20px; padding: 15px; background: #fff3cd; border-left: 4px solid #ffc107; color: #856404;">
-                                <strong>💡 Tip:</strong> If you see a CORS error, make sure your Apps Script is deployed with "Anyone" access.
-                            </p>
-                        </div>
-                    </div>
-                `;
-            }
-        }
-        
+        document.getElementById('allDatesButton').addEventListener('click', function() {
+            setDateInputsToFullRange();
+            onDateRangeChange();
+        });
+
         // Start loading data when the page loads
         initializeDashboard();
     </script>
