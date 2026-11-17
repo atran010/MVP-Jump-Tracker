@@ -262,6 +262,11 @@
             </div>
             
             <div class="control-group">
+                <label for="seasonSelect">Season</label>
+                <select id="seasonSelect"></select>
+            </div>
+
+            <div class="control-group">
                 <label for="startDate">Date Range</label>
                 <div class="date-container">
                     <input type="date" id="startDate">
@@ -312,6 +317,16 @@
         // Web App URL from Google Apps Script deployment
         const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwI2keQyhqePpuQ3NhWFoPj8upWNQujlhM6sG6mFU3oDocsSH7IcmQKVlq1CrO7Q0-e/exec';
         
+        // ===== SEASONS =====
+        // To add a season, add one line here. Dates are YYYY-MM-DD, inclusive.
+        // A season only shows in the dropdown once the sheet has test data inside it.
+        const SEASONS = [
+            { name: 'Fall/Winter 2025', start: '2025-08-01', end: '2026-02-15' },
+            { name: 'Spring 2026',      start: '2026-02-16', end: '2026-05-31' },
+            { name: 'Summer 2026',      start: '2026-06-01', end: '2026-09-30' },
+            { name: 'Fall/Winter 2026', start: '2026-10-01', end: '2027-02-15' }
+        ];
+
         // ===== GLOBAL VARIABLES =====
         let data = [];
         let cleanData = [];      // all valid rows, unfiltered
@@ -415,6 +430,54 @@
             endInput.value = toInputValue(maxDate);
         }
 
+        // Parse a YYYY-MM-DD string as a local date (no timezone shift)
+        function localDate(str, endOfDay) {
+            const [y, m, d] = str.split('-').map(Number);
+            return endOfDay ? new Date(y, m - 1, d, 23, 59, 59) : new Date(y, m - 1, d, 0, 0, 0);
+        }
+
+        // Seasons that actually have test data in the sheet
+        function seasonsWithData() {
+            return SEASONS.filter(s => {
+                const start = localDate(s.start, false);
+                const end = localDate(s.end, true);
+                return cleanData.some(row => {
+                    const d = parseDate(row.Date);
+                    return d >= start && d <= end;
+                });
+            });
+        }
+
+        // Fill the Season dropdown: each season with data, then All Seasons, then Custom
+        function buildSeasonOptions() {
+            const select = document.getElementById('seasonSelect');
+            select.innerHTML = '';
+            seasonsWithData().forEach(s => {
+                select.add(new Option(s.name, s.name));
+            });
+            select.add(new Option('All Seasons', '__all'));
+            select.add(new Option('Custom Dates', '__custom'));
+        }
+
+        // Set the date boxes to a season's window, clipped to the data the sheet has
+        function applySeason(value) {
+            if (value === '__all') {
+                setDateInputsToFullRange();
+                return;
+            }
+            const season = SEASONS.find(s => s.name === value);
+            if (!season) return;
+
+            const start = localDate(season.start, false);
+            const end = localDate(season.end, true);
+            const dates = cleanData.map(row => parseDate(row.Date))
+                .filter(d => !isNaN(d) && d >= start && d <= end);
+            if (dates.length === 0) return;
+
+            document.getElementById('startDate').value = toInputValue(new Date(Math.min(...dates)));
+            document.getElementById('endDate').value = toInputValue(new Date(Math.max(...dates)));
+        }
+
         // Rebuild filteredData and the athlete list from the current date boxes
         function applyDateFilter() {
             const startValue = document.getElementById('startDate').value;
@@ -479,15 +542,31 @@
 
             console.log('Clean data rows:', cleanData.length);
 
-            // On refresh, keep whatever window the user had picked
+            // On refresh, keep whatever season or window the user had picked
+            const seasonSelect = document.getElementById('seasonSelect');
+            const savedSeason = seasonSelect.value;
             const savedStart = document.getElementById('startDate').value;
             const savedEnd = document.getElementById('endDate').value;
 
             setDateInputsToFullRange();
+            buildSeasonOptions();
 
-            if (preserveDateRange && savedStart && savedEnd) {
+            const hasOption = v => [...seasonSelect.options].some(o => o.value === v);
+
+            if (preserveDateRange && savedSeason === '__custom' && savedStart && savedEnd) {
+                seasonSelect.value = '__custom';
                 document.getElementById('startDate').value = savedStart;
                 document.getElementById('endDate').value = savedEnd;
+            } else if (preserveDateRange && savedSeason && hasOption(savedSeason)) {
+                // Re-apply so a season picks up any new test days
+                seasonSelect.value = savedSeason;
+                applySeason(savedSeason);
+            } else {
+                // First load: open on the most recent season with data
+                const withData = seasonsWithData();
+                const latest = withData.length ? withData[withData.length - 1].name : '__all';
+                seasonSelect.value = latest;
+                applySeason(latest);
             }
 
             applyDateFilter();
@@ -1226,10 +1305,22 @@
         document.getElementById('metricSelect').addEventListener('change', updateCharts);
         document.getElementById('clearButton').addEventListener('click', clearSelection);
         document.getElementById('refreshButton').addEventListener('click', refreshData);
-        document.getElementById('startDate').addEventListener('change', onDateRangeChange);
-        document.getElementById('endDate').addEventListener('change', onDateRangeChange);
+        // Typing a date by hand switches the Season box to Custom Dates
+        function onManualDateChange() {
+            document.getElementById('seasonSelect').value = '__custom';
+            onDateRangeChange();
+        }
+        document.getElementById('startDate').addEventListener('change', onManualDateChange);
+        document.getElementById('endDate').addEventListener('change', onManualDateChange);
+
+        document.getElementById('seasonSelect').addEventListener('change', function() {
+            if (this.value === '__custom') return; // keep current dates, let them edit
+            applySeason(this.value);
+            onDateRangeChange();
+        });
 
         document.getElementById('allDatesButton').addEventListener('click', function() {
+            document.getElementById('seasonSelect').value = '__all';
             setDateInputsToFullRange();
             onDateRangeChange();
         });
